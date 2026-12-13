@@ -124,8 +124,10 @@ cp "$KTREE/tools/lib/bpf/libbpf.a" "$KBITS_DIR/libbpf/"
 cp "$KTREE"/tools/lib/bpf/*.h "$KBITS_DIR/libbpf/include/bpf/"
 rm -f "$KBITS_DIR"/libbpf/include/bpf/*internal*.h
 # version stamp: policy-loader builds assert their kernel-bits match the
-# KVER pinned in their VERSIONS.lock
-echo "$KVER" > "$KBITS_DIR/kver"
+# KVER pinned in their VERSIONS.lock. Match the artifact tag identity —
+# utsrelease may carry a '+' dirty-tree suffix that the publish pipeline
+# strips from tags
+echo "${KVER//+/}" > "$KBITS_DIR/kver"
 
 if grep -rlq 'BEGIN .*PRIVATE KEY' "$STAGE_DEV"; then
   echo "FATAL: private key material in kernel-devel stage — aborting" >&2
