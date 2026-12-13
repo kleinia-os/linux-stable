@@ -5,8 +5,10 @@
 #  (b) OCI artifact kleinia-kernel-devel:<KVER> (same tags) — the prepared
 #      out-of-tree build dir (Module.symvers, .config, scripts, headers)
 #      so external modules compile against exactly this kernel, plus the
-#      kernel-bits header set (vmlinux.h + tools headers + UAPI acb.h) at
-#      /usr/src/kleinia-kernel-bits for agent userspace/BPF builds
+#      kernel-bits header set (vmlinux.h + tools headers + UAPI acb.h,
+#      patched libbpf archive + headers, kver stamp) at
+#      /usr/src/kleinia-kernel-bits for agent userspace/BPF builds and
+#      the policy-loader (iox/cax) builds
 # Uses rootless podman on the dev box. CI runs it in
 # KARTIFACT_STAGE_ONLY=1 mode (staging only); the workflow's rootful
 # podman on the VM does the OCI build + dual-registry publish (internal
@@ -110,6 +112,20 @@ echo "== generating vmlinux.h from BTF =="
 bpftool btf dump file "$O/vmlinux" format c > "$KBITS_DIR/vmlinux.h"
 cp "$KTREE/include/uapi/linux/acb.h"    "$KBITS_DIR/acb.h"
 wc -l "$KBITS_DIR/vmlinux.h"
+
+# patched libbpf for the iox/cax policy loaders: the tree's tools/lib/bpf
+# carries bpf_map__attach_cache_ext_ops(); ship the prebuilt static archive
+# and its headers so loader builds never need the kernel tree
+make -C "$KTREE/tools/lib/bpf" -j"$(nproc)" >/dev/null
+nm "$KTREE/tools/lib/bpf/libbpf.a" | grep -q 'T bpf_map__attach_cache_ext_ops' \
+  || { echo "FATAL: tools/lib/bpf/libbpf.a lacks bpf_map__attach_cache_ext_ops (patched libbpf not built?)"; exit 3; }
+mkdir -p "$KBITS_DIR/libbpf/include/bpf"
+cp "$KTREE/tools/lib/bpf/libbpf.a" "$KBITS_DIR/libbpf/"
+cp "$KTREE"/tools/lib/bpf/*.h "$KBITS_DIR/libbpf/include/bpf/"
+rm -f "$KBITS_DIR"/libbpf/include/bpf/*internal*.h
+# version stamp: policy-loader builds assert their kernel-bits match the
+# KVER pinned in their VERSIONS.lock
+echo "$KVER" > "$KBITS_DIR/kver"
 
 if grep -rlq 'BEGIN .*PRIVATE KEY' "$STAGE_DEV"; then
   echo "FATAL: private key material in kernel-devel stage — aborting" >&2

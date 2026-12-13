@@ -11,6 +11,10 @@ CONFIG_SCHED_CLASS_EXT=y
 CONFIG_DEBUG_INFO_BTF=y
 CONFIG_DEBUG_INFO_BTF_MODULES=y
 CONFIG_MEMCG=y
+# /proc/config.gz: libbpf's kconfig-extern resolution for scx-style loaders
+# only probes /proc/config.gz and /boot/config-<kver>; the ostree /boot
+# carries no config file, so expose the running config here
+CONFIG_IKCONFIG_PROC=y
 
 # --- clean distro naming: 7.2.11-kleinia ---
 CONFIG_LOCALVERSION="-kleinia"
