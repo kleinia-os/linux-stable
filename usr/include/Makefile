@@ -69,6 +69,7 @@ no-header-test += asm-generic/%
 #
 # Sorted alphabetically.
 no-header-test-cxx += linux/auto_dev-ioctl.h
+no-header-test-cxx += linux/bus1.h
 no-header-test-cxx += linux/map_to_14segment.h
 no-header-test-cxx += linux/map_to_7segment.h
 no-header-test-cxx += linux/netfilter/xt_sctp.h
