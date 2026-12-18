@@ -423,9 +423,9 @@ b1_cdev_transfer_collect(
 		BUILD_BUG_ON(sizeof(*u_src) != sizeof(src));
 		BUILD_BUG_ON(sizeof(*u_dst) != sizeof(dst));
 
-		if (check_add_overflow(cmd->ptr_src, i, &ptr_src))
+		if (check_add_overflow(cmd->ptr_src, i * sizeof(*u_src), &ptr_src))
 			return -EFAULT;
-		if (check_add_overflow(cmd->ptr_dst, i, &ptr_dst))
+		if (check_add_overflow(cmd->ptr_dst, i * sizeof(*u_dst), &ptr_dst))
 			return -EFAULT;
 
 		u_src = BUS1_TO_PTR(ptr_src);
@@ -592,7 +592,7 @@ b1_cdev_release_collect(
 
 		BUILD_BUG_ON(sizeof(*u_id) != sizeof(id));
 
-		if (check_add_overflow(cmd->ptr_ids, i, &ptr_id))
+		if (check_add_overflow(cmd->ptr_ids, i * sizeof(*u_id), &ptr_id))
 			return -EFAULT;
 
 		u_id = BUS1_TO_PTR(ptr_id);
@@ -807,7 +807,8 @@ b1_cdev_send_import(
 
 		BUILD_BUG_ON(sizeof(*u_transfer) != sizeof(transfer));
 
-		if (check_add_overflow(message.ptr_transfers, i, &ptr_transfer))
+		if (check_add_overflow(message.ptr_transfers,
+				       i * sizeof(*u_transfer), &ptr_transfer))
 			return ERR_PTR(-EFAULT);
 
 		u_transfer = BUS1_TO_PTR(ptr_transfer);
@@ -852,14 +853,18 @@ b1_cdev_send_commit(
 
 	for (i = 0; i < cmd->n_destinations; ++i) {
 		struct b1_uobject *uhandle;
-		__u64 __user *u_dst, *u_error;
-		u64 ptr_dst, ptr_error, dst, error;
+		__u64 __user *u_dst;
+		u32 __user *u_error;
+		u64 ptr_dst, ptr_error, dst;
+		u32 error;
 
 		BUILD_BUG_ON(sizeof(*u_dst) != sizeof(dst));
 		BUILD_BUG_ON(sizeof(*u_error) != sizeof(error));
 
-		if (check_add_overflow(cmd->ptr_destinations, i, &ptr_dst) ||
-		    check_add_overflow(cmd->ptr_errors, i, &ptr_error))
+		if (check_add_overflow(cmd->ptr_destinations, i * sizeof(*u_dst),
+				       &ptr_dst) ||
+		    check_add_overflow(cmd->ptr_errors, i * sizeof(*u_error),
+				       &ptr_error))
 			return -EFAULT;
 
 		u_dst = BUS1_TO_PTR(ptr_dst);
@@ -943,7 +948,8 @@ b1_cdev_recv_export_transfers(
 
 		BUILD_BUG_ON(sizeof(*u_transfer) != sizeof(transfer));
 
-		if (check_add_overflow(message->ptr_transfers, i, &ptr_transfer))
+		if (check_add_overflow(message->ptr_transfers,
+				       i * sizeof(*u_transfer), &ptr_transfer))
 			return -EFAULT;
 
 		u_transfer = BUS1_TO_PTR(ptr_transfer);
