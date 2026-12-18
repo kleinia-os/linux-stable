@@ -5,8 +5,8 @@
 #  (b) OCI artifact kleinia-kernel-devel:<KVER> (same tags) — the prepared
 #      out-of-tree build dir (Module.symvers, .config, scripts, headers)
 #      so external modules compile against exactly this kernel, plus the
-#      kernel-bits header set (vmlinux.h + tools headers + UAPI acb.h,
-#      patched libbpf archive + headers, kver stamp) at
+#      kernel-bits header set (vmlinux.h + tools headers + UAPI acb.h and
+#      bus1.h, patched libbpf archive + headers, kver stamp) at
 #      /usr/src/kleinia-kernel-bits for agent userspace/BPF builds and
 #      the policy-loader (iox/cax) builds
 # Uses rootless podman on the dev box. CI runs it in
@@ -111,6 +111,7 @@ cp -a "$KTREE/tools/arch/x86/include/." "$KBITS_DIR/tools/arch/x86/include/"
 echo "== generating vmlinux.h from BTF =="
 bpftool btf dump file "$O/vmlinux" format c > "$KBITS_DIR/vmlinux.h"
 cp "$KTREE/include/uapi/linux/acb.h"    "$KBITS_DIR/acb.h"
+cp "$KTREE/include/uapi/linux/bus1.h"   "$KBITS_DIR/bus1.h"
 wc -l "$KBITS_DIR/vmlinux.h"
 
 # patched libbpf for the iox/cax policy loaders: the tree's tools/lib/bpf

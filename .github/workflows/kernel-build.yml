@@ -46,7 +46,7 @@ jobs:
           set -euo pipefail
           echo "host=$(hostname) cores=$(nproc) mem=$(free -h | awk 'NR==2{print $2}')"
           df -h /srv/kleinia-ci /srv/kleinia-cache | sed -n '1,3p'
-          for t in gcc make pahole ccache flex bison bc perl bpftool; do
+          for t in gcc make pahole ccache flex bison bc perl bpftool rustc cargo bindgen; do
             command -v "$t" >/dev/null || { echo "FATAL: $t not installed"; exit 2; }
           done
           curl -fsS "http://${ZOT_REGISTRY%%/*}/v2/" >/dev/null \

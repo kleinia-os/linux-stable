@@ -19,6 +19,14 @@ CONFIG_MEMCG=y
 CONFIG_IKCONFIG=y
 CONFIG_IKCONFIG_PROC=y
 
+# --- Rust support and bus1 ---
+# CONFIG_RUST only exists when a usable Rust toolchain is present at config
+# time; without one Kconfig silently drops it and every option that depends
+# on it. The Fedora baseline already carries the RUST-dependent options, so
+# they return as soon as the toolchain is there.
+CONFIG_RUST=y
+CONFIG_BUS1=y
+
 # --- clean distro naming: 7.2.11-kleinia ---
 CONFIG_LOCALVERSION="-kleinia"
 CONFIG_LOCALVERSION_AUTO=n

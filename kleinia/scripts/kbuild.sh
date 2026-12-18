@@ -34,6 +34,11 @@ CCACHE_MAXSIZE=25G ccache -M 25G >/dev/null 2>&1 || true
 mkdir -p "$O" "$CCACHE_DIR"
 cd "$KTREE"
 
+# Rust support is a hard prerequisite: bus1 is written in Rust. Without a
+# usable toolchain Kconfig silently drops CONFIG_RUST and every option that
+# depends on it, so surface the toolchain diagnosis before the config checks.
+make O="$O" -s rustavailable
+
 # 1) config: Fedora baseline + our fragment -> olddefconfig
 cp -f "$FEDCFG" "$O/.config"
 # merge_config.sh writes its scratch (mktemp ./.tmp.config.XXX) into the
@@ -55,6 +60,8 @@ need CONFIG_IKCONFIG_PROC y
 need CONFIG_DEBUG_INFO_BTF y
 need CONFIG_MEMCG y
 need CONFIG_EXT4_FS y
+need CONFIG_RUST y
+need CONFIG_BUS1 y
 grep -q '^CONFIG_LOCALVERSION="-kleinia"' "$O/.config" || { echo "FATAL: LOCALVERSION wrong"; exit 1; }
 need CONFIG_MODULE_SIG_ALL y
 grep -q '^CONFIG_MODULE_SIG_KEY="certs/module-signing.pem"' "$O/.config" || { echo "FATAL: MODULE_SIG_KEY wrong"; exit 1; }
