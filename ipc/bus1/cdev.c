@@ -342,7 +342,7 @@ static int b1_cdev_release(struct inode *inode, struct file *file)
 	struct b1_uobject *uobject, *usafe;
 
 	op = b1_op_new(upeer->peer);
-	if (!WARN_ON(!op)) {
+	if (!IS_ERR_OR_NULL(op)) {
 		rbtree_postorder_for_each_entry_safe(uobject, usafe,
 						     &upeer->objects,
 						     upeer_rb) {
@@ -356,23 +356,27 @@ static int b1_cdev_release(struct inode *inode, struct file *file)
 
 	b1_peer_end(upeer->peer);
 
+	/*
+	 * b1_op_new() returns error pointers on failure (never NULL), so
+	 * both alloc sites must test IS_ERR_OR_NULL().
+	 */
 	op = b1_op_new(upeer->peer);
-	WARN_ON(!op);
-	rbtree_postorder_for_each_entry_safe(uobject, usafe, &upeer->objects,
-					     upeer_rb) {
-		RB_CLEAR_NODE(&uobject->upeer_rb);
-		if (op) {
+	if (!IS_ERR_OR_NULL(op)) {
+		rbtree_postorder_for_each_entry_safe(uobject, usafe, &upeer->objects,
+						     upeer_rb) {
+			RB_CLEAR_NODE(&uobject->upeer_rb);
 			if (uobject->type == B1_UOBJECT_HANDLE) {
 				b1_op_release_handle(op, uobject->handle);
 				b1_handle_end(uobject->handle);
 			}
+			b1_upeer_unlink(upeer, uobject);
+			b1_uobject_free(uobject);
 		}
-		b1_upeer_unlink(upeer, uobject);
-		b1_uobject_free(uobject);
-	}
-	upeer->objects = RB_ROOT;
-	if (op)
+		upeer->objects = RB_ROOT;
 		b1_op_commit(no_free_ptr(op));
+	} else {
+		upeer->objects = RB_ROOT;
+	}
 
 	file->private_data = b1_upeer_free(upeer);
 	return 0;
@@ -783,6 +787,11 @@ b1_cdev_send_import(
 		return ERR_PTR(n);
 	if (n < message.n_data)
 		return ERR_PTR(-EMSGSIZE);
+	/*
+	 * The iovec may describe more bytes than the message carries; only
+	 * the first `n_data` bytes belong to the message (man page).
+	 */
+	n = message.n_data;
 
 	data = kvmalloc(n, GFP_KERNEL);
 	if (!data)
@@ -854,24 +863,16 @@ b1_cdev_send_commit(
 	for (i = 0; i < cmd->n_destinations; ++i) {
 		struct b1_uobject *uhandle;
 		__u64 __user *u_dst;
-		u32 __user *u_error;
-		u64 ptr_dst, ptr_error, dst;
-		u32 error;
+		u64 ptr_dst, dst;
 
 		BUILD_BUG_ON(sizeof(*u_dst) != sizeof(dst));
-		BUILD_BUG_ON(sizeof(*u_error) != sizeof(error));
 
 		if (check_add_overflow(cmd->ptr_destinations, i * sizeof(*u_dst),
-				       &ptr_dst) ||
-		    check_add_overflow(cmd->ptr_errors, i * sizeof(*u_error),
-				       &ptr_error))
+				       &ptr_dst))
 			return -EFAULT;
 
 		u_dst = BUS1_TO_PTR(ptr_dst);
-		u_error = BUS1_TO_PTR(ptr_error);
-		if (ptr_dst != BUS1_FROM_PTR(u_dst) ||
-		    ptr_error != BUS1_FROM_PTR(u_error) ||
-		    get_user(dst, u_dst))
+		if (ptr_dst != BUS1_FROM_PTR(u_dst) || get_user(dst, u_dst))
 			return -EFAULT;
 
 		uhandle = b1_upeer_find_handle(upeer, dst);
@@ -887,13 +888,33 @@ b1_cdev_send_commit(
 		);
 		if (r < 0)
 			return r;
-
-		error = 0;
-		if (put_user(error, u_error))
-			return -EFAULT;
 	}
 
 	b1_op_commit(no_free_ptr(op));
+
+	/*
+	 * The transaction is committed and every destination was queued:
+	 * only now are the per-destination error slots filled (the man page
+	 * promises they are written on success only; a failing send never
+	 * reaches this loop).
+	 */
+	for (i = 0; i < cmd->n_destinations; ++i) {
+		u32 __user *u_error;
+		u64 ptr_error;
+		u32 error = 0;
+
+		BUILD_BUG_ON(sizeof(*u_error) != sizeof(error));
+
+		if (check_add_overflow(cmd->ptr_errors, i * sizeof(*u_error),
+				       &ptr_error))
+			return -EFAULT;
+
+		u_error = BUS1_TO_PTR(ptr_error);
+		if (ptr_error != BUS1_FROM_PTR(u_error) ||
+		    put_user(error, u_error))
+			return -EFAULT;
+	}
+
 	return 0;
 }
 
@@ -915,10 +936,16 @@ b1_cdev_ioctl_send(struct b1_upeer *upeer, unsigned long arg)
 
 	mutex_lock(&upeer->lock);
 	umessage = b1_cdev_send_import(upeer, &cmd);
-	if (IS_ERR(umessage))
+	if (IS_ERR(umessage)) {
+		/*
+		 * b1_umessage_free() dereferences its argument, so an error
+		 * pointer must never reach it: clear it and keep the code.
+		 */
 		r = PTR_ERR(umessage);
-	else
+		umessage = NULL;
+	} else {
 		r = b1_cdev_send_commit(upeer, &cmd, umessage);
+	}
 	umessage = b1_umessage_free(umessage);
 	mutex_unlock(&upeer->lock);
 
