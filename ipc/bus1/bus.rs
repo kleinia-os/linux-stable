@@ -101,6 +101,12 @@ struct TxNode {
     peer_link: lll::Node,
     // XXX: Switch to atomic pointers once available.
     tx: atomic::Atomic<usize>,
+    // True once this transaction node was successfully queued on a
+    // receiving peer. `Op::commit()` step 3 only raises the receiver's
+    // readiness counter for entries that were actually queued, so a
+    // suppressed notification (or a link failure on a sealed queue)
+    // cannot inflate the poll readiness of a peer.
+    queued: atomic::Atomic<bool>,
 }
 
 util::field::impl_pin_field!(TxNode, peer_link, lll::Node);
@@ -265,6 +271,22 @@ impl Peer {
         Handle::new(from.node.clone(), self.into())
     }
 
+    /// Account for one committed transaction being dequeued.
+    ///
+    /// `queue_committed` counts committed transactions linked on this peer
+    /// that have not been dequeued, yet. It is raised once per transaction
+    /// in `Op::commit()` and must be lowered exactly once when the entry
+    /// leaves the peer's queues via `Self::pop()` or `Self::peek()`. This
+    /// keeps poll readiness (`Self::readable()`) an exact reflection of
+    /// "committed and not yet taken", so poll/epoll block until a message
+    /// actually arrives. The counter can retain a positive residue if
+    /// transactions race a peer shutdown (`Self::end()`); such a peer is
+    /// unreachable for pollers, so the residue dies with the object.
+    fn dequeue_committed(&self) {
+        let prev = self.queue_committed.fetch_sub(1, atomic::Relaxed);
+        kernel::warn_on!(prev == 0);
+    }
+
     fn readable(
         self: ArcBorrow<'_, Self>,
     ) -> bool {
@@ -305,6 +327,7 @@ impl Peer {
             true
         } else {
             ready.unlink_front();
+            self.dequeue_committed();
             self.peek(peek)
         }
     }
@@ -312,7 +335,9 @@ impl Peer {
     fn pop(self: ArcBorrow<'_, Self>) {
         let mut peer_guard = self.inner.lock();
         let (ready, _) = peer_guard.as_mut().unfold_mut();
-        ready.unlink_front();
+        if ready.unlink_front().is_some() {
+            self.dequeue_committed();
+        }
     }
 }
 
@@ -786,6 +811,7 @@ impl Op {
                 c.try_unlink_and_move_next();
                 continue;
             }
+            m.tx_node.queued.store(true, atomic::Relaxed);
 
             c.move_next();
         }
@@ -793,16 +819,19 @@ impl Op {
         let mut c = nodes.as_mut().cursor_mut_first();
         while let Some(n) = c.get_clone() {
             let mut node_guard = n.inner.lock();
-            let (handles,) = node_guard.as_mut().unfold_mut();
+            let (mut handles,) = node_guard.as_mut().unfold_mut();
 
-            let mut c_inner = handles.cursor_mut_first();
+            let mut c_inner = handles.as_mut().cursor_mut_first();
             while let Some(h) = c_inner.get_clone() {
                 h.release_node.set_tx(tx.into());
 
                 let to = h.owner.as_arc_borrow();
-                let txnode = TxNodeRef::new_release_node(util::arc_unpin(h.clone()));
+                let txnode =
+                    TxNodeRef::new_release_node(util::arc_unpin(h.clone()));
                 if let Err(_) = to.queue.try_link_front(txnode) {
                     kernel::warn_on!(true);
+                } else {
+                    h.release_node.queued.store(true, atomic::Relaxed);
                 }
 
                 c_inner.move_next();
@@ -836,12 +865,9 @@ impl Op {
                 let txnode = TxNodeRef::new_release_handle(h.clone());
                 if let Err(_) = to.queue.try_link_front(txnode) {
                     kernel::warn_on!(true);
-                    c.try_unlink_and_move_next();
-                    continue;
+                } else {
+                    h.release_handle.queued.store(true, atomic::Relaxed);
                 }
-            } else {
-                c.try_unlink_and_move_next();
-                continue;
             }
 
             c.move_next();
@@ -865,8 +891,10 @@ impl Op {
                 let b = unsafe { Handle::borrow_raw(*t) };
                 b.link();
             }
-            m.via.node.owner.queue_committed.add(1, atomic::Relaxed);
-            m.via.node.owner.wake();
+            if m.tx_node.queued.load(atomic::Relaxed) {
+                m.via.node.owner.queue_committed.add(1, atomic::Relaxed);
+                m.via.node.owner.wake();
+            }
         });
 
         nodes.clear_with(|n| {
@@ -874,14 +902,18 @@ impl Op {
             let (handles,) = node_guard.as_mut().unfold_mut();
 
             handles.clear_with(|h| {
-                h.owner.queue_committed.add(1, atomic::Relaxed);
-                h.owner.wake();
+                if h.release_node.queued.load(atomic::Relaxed) {
+                    h.owner.queue_committed.add(1, atomic::Relaxed);
+                    h.owner.wake();
+                }
             });
         });
 
         handles.clear_with(|h| {
-            h.node.owner.queue_committed.add(1, atomic::Relaxed);
-            h.node.owner.wake();
+            if h.release_handle.queued.load(atomic::Relaxed) {
+                h.node.owner.queue_committed.add(1, atomic::Relaxed);
+                h.node.owner.wake();
+            }
         });
     }
 }
@@ -904,6 +936,7 @@ impl TxNode {
             kind,
             peer_link: lll::Node::new(),
             tx: atomic::Atomic::new(0),
+            queued: atomic::Atomic::new(false),
         }
     }
 
