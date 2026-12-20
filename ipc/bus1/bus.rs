@@ -247,8 +247,27 @@ impl Peer {
         let mut op = core::pin::pin!(Op::with(self.into(), self.shutdown.clone()));
 
         // Properly release all handles that are currently queued on pending
-        // messages.
+        // messages. Entries reached by a peek (prefetch moves committed
+        // entries off the raw queue onto the ready list) must be discarded
+        // as well: a peer closed after a peek without a following pop has
+        // its messages on the ready/busy lists, and discarding only the raw
+        // queue would strand those messages together with the resource
+        // charges pinned by their shared bodies.
         let mut q = self.queue.seal();
+        {
+            let mut peer_guard = self.inner.lock();
+            let (ready, busy) = peer_guard.as_mut().unfold_mut();
+            // An entry was just taken off its list, so it is not linked
+            // anywhere else and linking it cannot fail.
+            while let Some(v) = ready.unlink_front() {
+                let linked = q.try_link_front(v);
+                debug_assert!(linked.is_ok());
+            }
+            while let Some(v) = busy.unlink_front() {
+                let linked = q.try_link_front(v);
+                debug_assert!(linked.is_ok());
+            }
+        }
         while let Some(v) = q.unlink_front() {
             if let Some(m) = TxNodeRef::as_user(&v) {
                 for t in &*m.transfers {
