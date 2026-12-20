@@ -362,13 +362,12 @@ static int b1_cdev_release(struct inode *inode, struct file *file)
 	 */
 	op = b1_op_new(upeer->peer);
 	if (!IS_ERR_OR_NULL(op)) {
-		rbtree_postorder_for_each_entry_safe(uobject, usafe, &upeer->objects,
+		rbtree_postorder_for_each_entry_safe(uobject, usafe,
+						     &upeer->objects,
 						     upeer_rb) {
 			RB_CLEAR_NODE(&uobject->upeer_rb);
-			if (uobject->type == B1_UOBJECT_HANDLE) {
+			if (uobject->type == B1_UOBJECT_HANDLE)
 				b1_op_release_handle(op, uobject->handle);
-				b1_handle_end(uobject->handle);
-			}
 			b1_upeer_unlink(upeer, uobject);
 			b1_uobject_free(uobject);
 		}
@@ -621,7 +620,7 @@ b1_cdev_release_commit(
 	struct list_head *uobjs
 ) {
 	struct b1_op *op __free(b1_op_free) = NULL;
-	struct b1_uobject *uobject;
+	struct b1_uobject *uobject, *utmp;
 
 	lockdep_assert_held(&upeer->lock);
 
@@ -629,24 +628,37 @@ b1_cdev_release_commit(
 	if (IS_ERR(op))
 		return PTR_ERR(op);
 
-	while ((uobject = list_first_entry_or_null(uobjs,
-						   struct b1_uobject,
-						   op_link))) {
-		list_del_init(&uobject->op_link);
-
+	/*
+	 * Queue all releases first. The objects stay linked on `uobjs`
+	 * across the commit: the deferred pass below is what frees them.
+	 */
+	list_for_each_entry_safe(uobject, utmp, uobjs, op_link) {
 		if (uobject->type == B1_UOBJECT_NODE) {
 			b1_op_release_node(op, uobject->node);
 			b1_node_end(uobject->node);
 		} else if (uobject->type == B1_UOBJECT_HANDLE) {
 			b1_op_release_handle(op, uobject->handle);
-			b1_handle_end(uobject->handle);
 		}
 
 		b1_upeer_unlink(upeer, uobject);
-		b1_uobject_free(uobject);
 	}
 
 	b1_op_commit(no_free_ptr(op));
+
+	/*
+	 * The transaction is committed and every release was queued: only
+	 * now retire the user-space objects. `b1_handle_end()` is the
+	 * owner-side post-commit hook (it verifies the release transaction
+	 * unlinked the handle), so it must run after `b1_op_commit()`, not
+	 * before.
+	 */
+	list_for_each_entry_safe(uobject, utmp, uobjs, op_link) {
+		list_del_init(&uobject->op_link);
+		if (uobject->type == B1_UOBJECT_HANDLE)
+			b1_handle_end(uobject->handle);
+		b1_uobject_free(uobject);
+	}
+
 	return 0;
 }
 
