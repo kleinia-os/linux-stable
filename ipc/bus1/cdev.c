@@ -979,6 +979,18 @@ b1_cdev_recv_export_transfers(
 	if (unlikely(message->ptr_transfers != BUS1_FROM_PTR(u_transfers)))
 		return -EFAULT;
 
+	/*
+	 * The caller-provided array must be large enough for every handle
+	 * carried by the message. On shortage, report EMSIZE and fill in
+	 * the required sizes so user-space can retry with a bigger array
+	 * (two-step sizing, matching the man page).
+	 */
+	if (peek->n_transfers > message->n_transfers) {
+		message->n_transfers = peek->n_transfers;
+		message->n_data = peek->n_data;
+		return -EMSGSIZE;
+	}
+
 	for (i = 0; i < peek->n_transfers; ++i) {
 		struct b1_uobject *uhandle;
 		struct bus1_transfer __user *u_transfer;
@@ -1048,8 +1060,11 @@ b1_cdev_recv_export_data(
 		return n;
 	if (n < message->n_data)
 		return -EMSGSIZE;
-	if (message->n_data < peek->n_data)
+	if (message->n_data < peek->n_data) {
+		/* Two-step sizing: report the required size to user-space. */
+		message->n_data = peek->n_data;
 		return -EMSGSIZE;
+	}
 	if (!copy_to_iter_full(peek->data, peek->n_data, &iov_iter))
 		return -EFAULT;
 
@@ -1271,6 +1286,13 @@ b1_cdev_ioctl_recv(struct b1_upeer *upeer, unsigned long arg)
 			r = -EFAULT;
 		else
 			b1_peer_pop(upeer->peer);
+	} else if (r == -EMSGSIZE) {
+		/*
+		 * Two-step sizing: the required buffer sizes were filled
+		 * into the message fields; hand them back to user-space.
+		 */
+		if (copy_to_user(u_message, &message, sizeof(message)))
+			r = -EFAULT;
 	}
 	mutex_unlock(&upeer->lock);
 
