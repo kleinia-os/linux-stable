@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 #include <linux/cleanup.h>
+#include <linux/cgroup.h>
 #include <linux/container_of.h>
 #include <linux/cred.h>
 #include <linux/err.h>
@@ -35,6 +36,14 @@ struct b1_uobject {
 		struct b1_handle *handle;
 	};
 
+	/*
+	 * Active charge of the object's slot resources on the owning peer's
+	 * resource context. Zero-initialized at creation; charged once when
+	 * the object enters a peer's namespace, discharged when the object
+	 * is freed.
+	 */
+	struct b1_acct_charge charge;
+
 	struct rb_node upeer_rb;
 	struct list_head op_link;
 };
@@ -42,6 +51,14 @@ struct b1_uobject {
 struct b1_upeer {
 	struct b1_peer *peer;
 	wait_queue_head_t waitq;
+
+	/*
+	 * Resource context this peer claims from: the actor was created for
+	 * the accounting key (cgroup id) of the task that opened the peer,
+	 * pinned for the lifetime of the file description, exactly like the
+	 * peer's identity survives fd passing unchanged.
+	 */
+	struct b1_acct_actor *actor;
 
 	struct mutex lock;
 	struct rb_root objects;
@@ -135,6 +152,7 @@ b1_uobject_free(struct b1_uobject *uobject)
 			break;
 		}
 
+		b1_acct_charge_deinit(&uobject->charge);
 		kfree(uobject);
 	}
 
@@ -186,6 +204,7 @@ b1_upeer_free(struct b1_upeer *upeer)
 		WARN_ON(!RB_EMPTY_ROOT(&upeer->objects));
 		mutex_destroy(&upeer->lock);
 		upeer->peer = b1_peer_unref(upeer->peer);
+		upeer->actor = b1_acct_actor_unref(upeer->actor);
 		kfree(upeer);
 	}
 
@@ -280,9 +299,28 @@ b1_upeer_find_handle(struct b1_upeer *upeer, u64 id)
 	return uobject;
 }
 
+/*
+ * Charge one slot of the OBJECTS resource on the peer's own resource
+ * context, claiming one node/handle object for this peer. Every kernel
+ * object entering a peer's namespace (node creation, handle creation via
+ * TRANSFER, handle creation via RECV of a transferred handle) goes through
+ * the two constructors below, so this is the single charge point for the
+ * OBJECTS slot; the matching discharge happens in b1_uobject_free().
+ */
+static int b1_uobject_charge_objects(struct b1_upeer *upeer,
+				     struct b1_uobject *uobject)
+{
+	b1_acct_value_t amount[_B1_ACCT_SLOT_N] = { 0 };
+
+	amount[B1_ACCT_SLOT_OBJECTS] = 1;
+	return b1_acct_actor_charge(upeer->actor, &uobject->charge,
+				    upeer->actor, &amount);
+}
+
 static struct b1_uobject *b1_upeer_new_node(struct b1_upeer *upeer)
 {
 	struct b1_uobject *unode __free(b1_uobject_free) = NULL;
+	int r;
 
 	lockdep_assert_held(&upeer->lock);
 
@@ -291,6 +329,9 @@ static struct b1_uobject *b1_upeer_new_node(struct b1_upeer *upeer)
 		return unode;
 
 	unode->type = B1_UOBJECT_NODE;
+	r = b1_uobject_charge_objects(upeer, unode);
+	if (r)
+		return ERR_PTR(r);
 
 	return no_free_ptr(unode);
 }
@@ -298,6 +339,7 @@ static struct b1_uobject *b1_upeer_new_node(struct b1_upeer *upeer)
 static struct b1_uobject *b1_upeer_new_handle(struct b1_upeer *upeer)
 {
 	struct b1_uobject *uhandle __free(b1_uobject_free) = NULL;
+	int r;
 
 	lockdep_assert_held(&upeer->lock);
 
@@ -306,8 +348,27 @@ static struct b1_uobject *b1_upeer_new_handle(struct b1_upeer *upeer)
 		return uhandle;
 
 	uhandle->type = B1_UOBJECT_HANDLE;
+	r = b1_uobject_charge_objects(upeer, uhandle);
+	if (r)
+		return ERR_PTR(r);
 
 	return no_free_ptr(uhandle);
+}
+
+/*
+ * Read the default cgroup id of the calling task. The cgroup id (the kernfs
+ * id of the default hierarchy member) is the accounting key of the resource
+ * context a new peer claims from.
+ */
+static u64 b1_cdev_cgroup_id(void)
+{
+	u64 id;
+
+	rcu_read_lock_sched();
+	id = cgroup_id(task_dfl_cgroup(current));
+	rcu_read_unlock_sched();
+
+	return id;
 }
 
 static int b1_cdev_open(struct inode *inode, struct file *file)
@@ -318,7 +379,7 @@ static int b1_cdev_open(struct inode *inode, struct file *file)
 	struct b1_acct_user *user __free(b1_acct_user_unref) = NULL;
 	struct b1_upeer *upeer __free(b1_upeer_free) = NULL;
 
-	user = b1_acct_get_user(cdev->acct, __kuid_val(file->f_cred->euid));
+	user = b1_acct_get_user(cdev->acct, b1_cdev_cgroup_id());
 	if (IS_ERR(user))
 		return PTR_ERR(user);
 
@@ -330,6 +391,7 @@ static int b1_cdev_open(struct inode *inode, struct file *file)
 	if (IS_ERR(upeer))
 		return PTR_ERR(upeer);
 
+	upeer->actor = b1_acct_actor_ref(actor);
 	b1_peer_begin(upeer->peer);
 	file->private_data = no_free_ptr(upeer);
 	return 0;
@@ -650,7 +712,7 @@ b1_cdev_release_commit(
 	 * now retire the user-space objects. `b1_handle_end()` is the
 	 * owner-side post-commit hook (it verifies the release transaction
 	 * unlinked the handle), so it must run after `b1_op_commit()`, not
-	 * before.
+	 * before. The free also discharges the object's resource charge.
 	 */
 	list_for_each_entry_safe(uobject, utmp, uobjs, op_link) {
 		list_del_init(&uobject->op_link);
@@ -718,6 +780,48 @@ DEFINE_FREE(
 		b1_umessage_free(_T);
 )
 
+DEFINE_FREE(
+	b1_charge_free,
+	struct b1_acct_charge *,
+	if (_T)
+		b1_acct_charge_free(_T);
+)
+
+/**
+ * b1_acct_charge_alloc() - allocate a zeroed, empty charge
+ *
+ * The charge is allocated with memcg accounting enabled, since it pins the
+ * resources of a message for its whole lifetime.
+ *
+ * Return: A pointer to the new charge is returned, NULL on failure.
+ */
+struct b1_acct_charge *b1_acct_charge_alloc(void)
+{
+	struct b1_acct_charge *charge;
+
+	charge = kzalloc(sizeof(*charge), GFP_KERNEL_ACCOUNT);
+	if (charge)
+		b1_acct_charge_init(charge);
+
+	return charge;
+}
+
+/**
+ * b1_acct_charge_free() - discharge a charge and free its memory
+ * @charge:	charge to discharge and free, or NULL
+ *
+ * Any resources still claimed by the charge are returned to the accounting
+ * system, then the charge object itself is freed. If @charge is NULL, this
+ * is a no-op.
+ */
+void b1_acct_charge_free(struct b1_acct_charge *charge)
+{
+	if (charge) {
+		b1_acct_charge_deinit(charge);
+		kfree(charge);
+	}
+}
+
 static struct b1_umessage *
 b1_umessage_new(struct b1_upeer *upeer, u64 n_transfers)
 {
@@ -751,7 +855,9 @@ b1_cdev_send_import(
 	const struct iovec __user *u_data_vecs;
 	struct iovec iov_stack[UIO_FASTIOV];
 	struct iovec *iov_vec __free(kfree) = NULL;
+	struct b1_acct_charge *charge __free(b1_charge_free) = NULL;
 	void *data __free(kvfree) = NULL;
+	b1_acct_value_t amount[_B1_ACCT_SLOT_N] = { 0 };
 	struct bus1_message message;
 	unsigned int u_n_data_vecs;
 	struct iov_iter iov_iter;
@@ -805,13 +911,30 @@ b1_cdev_send_import(
 	 */
 	n = message.n_data;
 
-	data = kvmalloc(n, GFP_KERNEL);
+	/*
+	 * Charge the message bytes on the sender's own resource context,
+	 * before any memory is allocated or anything is queued. A failing
+	 * charge (EDQUOT) aborts the send before the transaction exists.
+	 * The charge travels with the shared message body and is discharged
+	 * when the kernel releases the pinned buffer (last receiver popped
+	 * the message, or every destination dropped it).
+	 */
+	amount[B1_ACCT_SLOT_BYTES] = n;
+	charge = b1_acct_charge_alloc();
+	if (!charge)
+		return ERR_PTR(-ENOMEM);
+	r = b1_acct_actor_charge(upeer->actor, charge, upeer->actor, &amount);
+	if (r)
+		return ERR_PTR(r);
+
+	data = kvmalloc(n, GFP_KERNEL | __GFP_ACCOUNT);
 	if (!data)
 		return ERR_PTR(-ENOMEM);
 	if (!copy_from_iter_full(data, n, &iov_iter))
 		return ERR_PTR(-EFAULT);
 
-	umessage->shared = b1_message_shared_new(n, no_free_ptr(data));
+	umessage->shared = b1_message_shared_new(n, no_free_ptr(data),
+						 no_free_ptr(charge));
 	if (IS_ERR(umessage->shared)) {
 		r = PTR_ERR(umessage->shared);
 		umessage->shared = NULL;
@@ -1111,7 +1234,7 @@ b1_cdev_recv_user(
 	*metadata = (struct bus1_metadata){
 		.flags = 0,
 		.id = unode->id,
-		.account = BUS1_INVALID,
+		.account = peek->account,
 	};
 	*message = (struct bus1_message){
 		.flags = 0,
@@ -1354,11 +1477,21 @@ struct b1_cdev *b1_cdev_new(struct b1_acct *acct)
 		return ERR_PTR(-ENOMEM);
 
 	cdev->acct = b1_acct_ref(acct);
+	/*
+	 * The device node is created 0660 (owner and root group only): a
+	 * peer is a long-lived resource context charged against the
+	 * opener's resource context, so handing the node to every user by
+	 * default (0666) would let any local task pin kernel memory under
+	 * a full resource context. Processes that drop to a non-root uid
+	 * while keeping gid 0 in their groups (the usual service-drop
+	 * pattern) keep access; everyone else needs a udev rule, a POSIX
+	 * ACL or logind's uaccess tag on the node.
+	 */
 	cdev->misc = (struct miscdevice){
 		.fops = &b1_cdev_fops,
 		.minor = MISC_DYNAMIC_MINOR,
 		.name = KBUILD_MODNAME,
-		.mode = S_IRUGO | S_IWUGO,
+		.mode = S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP,
 	};
 
 	r = misc_register(&cdev->misc);

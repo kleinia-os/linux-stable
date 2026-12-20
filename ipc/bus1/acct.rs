@@ -661,6 +661,13 @@ impl Actor {
         unsafe { ArcBorrow::from_raw(this.cast::<Self>()) }
     }
 
+    /// Return the id of the resource context (accounting user) this actor
+    /// operates for. This is the value exposed to user-space as
+    /// `metadata.account` on received messages.
+    pub(crate) fn account_id(&self) -> Id {
+        self.user.arc.id
+    }
+
     // Return the memory address of the actor as integer.
     //
     // The same value can be obtained via `(&raw const *actor).addr()`. Note

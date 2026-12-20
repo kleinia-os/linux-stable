@@ -15,7 +15,11 @@
 #include <linux/types.h>
 #include <uapi/linux/bus1.h>
 
-typedef __u32 b1_acct_id_t;
+/*
+ * Accounting key of a resource context. Must be wide enough to hold both a
+ * kuid (32 bits) and a cgroup id (64-bit kernfs id).
+ */
+typedef __u64 b1_acct_id_t;
 typedef __u64 b1_acct_value_t;
 
 struct b1_acct;
@@ -50,6 +54,14 @@ struct b1_acct_charge {
 
 #define B1_ACCT_CHARGE_INIT() ((struct b1_acct_charge){})
 
+/*
+ * Allocate an empty, memcg-accounted charge and free a charge (discharging
+ * it first). Provided by the C module code; the Rust module core uses the
+ * free helper to release charges handed over with a message body.
+ */
+struct b1_acct_charge *b1_acct_charge_alloc(void);
+void b1_acct_charge_free(struct b1_acct_charge *charge);
+
 struct b1_acct *b1_acct_new(const b1_acct_value_t (*maxima)[_B1_ACCT_SLOT_N]);
 struct b1_acct *b1_acct_ref(struct b1_acct *acct);
 struct b1_acct *b1_acct_unref(struct b1_acct *acct);
@@ -58,9 +70,17 @@ struct b1_acct_actor *b1_acct_actor_new(struct b1_acct_user *user);
 struct b1_acct_actor *b1_acct_actor_ref(struct b1_acct_actor *actor);
 struct b1_acct_actor *b1_acct_actor_unref(struct b1_acct_actor *actor);
 
+/*
+ * Charge `amount` on the resource context of `actor` (the charged party),
+ * claimed by `claimant` (the acting party). Self-charges
+ * (`claimant == actor`) consume the actor's own context up to its limits;
+ * charges on a foreign context are subject to a dynamic cross-user quota.
+ * Returns 0, or -EDQUOT/-EXFULL when a quota level rejects the claim.
+ */
 int b1_acct_actor_charge(
 	struct b1_acct_actor *actor,
 	struct b1_acct_charge *charge,
+	struct b1_acct_actor *claimant,
 	const b1_acct_value_t (*amount)[_B1_ACCT_SLOT_N]
 );
 
@@ -103,6 +123,9 @@ struct b1_peer_peek {
 			struct b1_handle **transfers;
 			u64 n_data;
 			void *data;
+			/* Resource-context id of the sender (as documented
+			 * for metadata.account). */
+			b1_acct_id_t account;
 		} user;
 		struct b1_peer_peek_node_release {
 			struct b1_handle *handle;
@@ -170,7 +193,16 @@ DEFINE_FREE(
 
 /* message_shared */
 
-struct b1_message_shared *b1_message_shared_new(u64 n_data, void *data);
+/*
+ * Create a shared message body over an owned `data` KVBox of length
+ * `n_data`. Ownership of `charge` transfers to the returned object: the
+ * charge must have been initialized and successfully charged exactly once
+ * by the caller, and is discharged and freed when the last reference to
+ * the message body is dropped. On error both `data` and `charge` are
+ * consumed (the caller retains nothing to clean up).
+ */
+struct b1_message_shared *b1_message_shared_new(u64 n_data, void *data,
+						struct b1_acct_charge *charge);
 struct b1_message_shared *b1_message_shared_ref(struct b1_message_shared *shared);
 struct b1_message_shared *b1_message_shared_unref(struct b1_message_shared *shared);
 

@@ -82,6 +82,12 @@ util::field::impl_pin_field!(Message, tx_node, TxNode);
 
 struct MessageShared {
     data: KVBox<[u8]>,
+    // Owned pointer to a C-side `b1_acct_charge`. The charge is taken at
+    // message-send time by the caller of `b1_message_shared_new()` and is
+    // discharged (and freed) exactly once when the last reference to the
+    // shared message body is dropped, i.e. when the kernel releases the
+    // pinned message buffer. `NULL` means no charge is attached.
+    charge: *mut capi::b1_acct_charge,
 }
 
 struct Op {
@@ -316,6 +322,8 @@ impl Peer {
             peek.u.user.transfers = m.transfers.as_ptr().cast_mut();
             peek.u.user.n_data = m.shared.data.len() as u64;
             peek.u.user.data = m.shared.data.as_ptr().cast_mut().cast();
+            peek.u.user.account =
+                m.via.node.owner.actor.account_id();
             true
         } else if let Some(h) = TxNodeRef::as_release_node(&txref) {
             peek.type_ = capi::bus1_message_type_BUS1_MESSAGE_TYPE_NODE_RELEASE;
@@ -631,10 +639,12 @@ impl Drop for Message {
 impl MessageShared {
     fn with(
         data: KVBox<[u8]>,
+        charge: *mut capi::b1_acct_charge,
     ) -> Result<Arc<Self>, AllocError> {
         Arc::new(
             Self {
                 data,
+                charge,
             },
             GFP_KERNEL,
         )
@@ -673,6 +683,25 @@ impl MessageShared {
         // SAFETY: Caller guarantees `this` is from `Self::into_raw()` and
         // will not be released for `'a`.
         unsafe { ArcBorrow::from_raw(this.cast::<Self>()) }
+    }
+}
+
+impl Drop for MessageShared {
+    fn drop(&mut self) {
+        let charge = core::mem::replace(&mut self.charge, core::ptr::null_mut());
+
+        if let Some(charge_nn) = NonNull::new(charge) {
+            // SAFETY: `charge` was initialized via `b1_acct_charge_init()` by
+            //     the C caller of `b1_message_shared_new()`, successfully
+            //     charged exactly once, and handed to this object without
+            //     having been discharged before.
+            let charge_ref = unsafe { acct::Charge::from_capi(charge_nn.as_ptr()) };
+            charge_ref.discharge();
+            // SAFETY: `charge` was allocated via `b1_acct_charge_alloc()` by
+            //     the C caller of `b1_message_shared_new()` and ownership was
+            //     transferred to this object.
+            unsafe { capi::b1_acct_charge_free(charge_nn.as_ptr()) };
+        }
     }
 }
 
@@ -1411,6 +1440,7 @@ unsafe extern "C" fn handle_end(
 unsafe extern "C" fn message_shared_new(
     n_data: u64,
     data: *mut kernel::ffi::c_void,
+    charge: *mut capi::b1_acct_charge,
 ) -> *mut capi::b1_message_shared {
     let data_v = core::ptr::slice_from_raw_parts_mut::<u8>(
         data.cast(),
@@ -1420,9 +1450,19 @@ unsafe extern "C" fn message_shared_new(
     // SAFETY: Caller guarantees `data` is an owned KVBox of length `n_data`.
     let data_kv = unsafe { KVBox::from_raw(data_v) };
 
-    match MessageShared::with(data_kv) {
+    // Ownership of `charge` transfers to the returned object (see the field
+    // documentation). On failure both the data buffer (dropped with the
+    // local `KVBox`) and the charge (discharged and freed explicitly) are
+    // consumed here; the caller retains nothing to clean up.
+    match MessageShared::with(data_kv, charge) {
         Ok(v) => MessageShared::into_raw(v),
-        Err(AllocError) => ENOMEM.to_ptr(),
+        Err(AllocError) => {
+            // SAFETY: `charge` was allocated via `b1_acct_charge_alloc()` by
+            //     the C caller and its ownership returned to this function
+            //     on the failure path.
+            unsafe { capi::b1_acct_charge_free(charge) };
+            ENOMEM.to_ptr()
+        },
     }
 }
 
