@@ -15,6 +15,8 @@ enum MessageError {
     Alloc(AllocError),
     /// The target handle or a transfer handle is not owned by the operator.
     HandleForeign,
+    /// The node behind the target handle has been retired by its owner.
+    NodeRetired,
 }
 
 #[pin_data]
@@ -37,6 +39,10 @@ struct PeerLocked {
 struct Node {
     owner: Arc<Peer>,
     userdata: atomic::Atomic<usize>,
+    // Set once the owner retired the node (`Self::end()`). Sends via any
+    // handle still pointing at this node are rejected afterwards instead
+    // of being queued into a peer that will never look at them.
+    retired: atomic::Atomic<bool>,
     op_rb: rb::Node,
     #[pin]
     inner: kernel::sync::Mutex<NodeLocked>,
@@ -385,6 +391,7 @@ impl Node {
             pin_init!(Self {
                 owner,
                 userdata: atomic::Atomic::new(0),
+                retired: atomic::Atomic::new(false),
                 op_rb: rb::Node::new(),
                 inner <- kernel::sync::new_mutex!(
                     NodeLocked {
@@ -442,10 +449,13 @@ impl Node {
 
     fn end(&self) {
         // Called when a node has been released and a node owner will refrain
-        // from using it, anymore. Preferably, we would verify that the node
-        // has a transaction assigned (yet might be pending), but so far nodes
-        // do not carry such information, only their linked handles. Hence, we
-        // perform no validation for now.
+        // from using it, anymore. Mark the node as retired, so remaining
+        // handles on other peers fail their sends with a clear error rather
+        // than queueing messages that nobody will ever dequeue. Also prefer
+        // to verify that the node has a transaction assigned (yet might be
+        // pending), but so far nodes do not carry such information, only
+        // their linked handles. Hence, we perform no validation for now.
+        self.retired.store(true, atomic::Relaxed);
     }
 }
 
@@ -692,6 +702,13 @@ impl Op {
             return Err(MessageError::HandleForeign);
         }
 
+        // Reject sends into a retired node right here: queueing a message
+        // into the owner's queue after retirement would silently strand it
+        // (the owner has no way to associate it with a live node anymore).
+        if to.node.retired.load(atomic::Relaxed) {
+            return Err(MessageError::NodeRetired);
+        }
+
         msg = Message::with(to.into(), transfers, shared)?;
 
         let (_, _, messages, _, _) = self.unfold_mut();
@@ -795,19 +812,38 @@ impl Op {
             c.move_next();
         }
 
+        // The node owner is notified when the very last handle to a node is
+        // released ("last handle"). Releasing a non-final handle must not
+        // retire the node for its owner, or every other holder's messages
+        // would be silently dropped from then on. The handle is always
+        // unlinked from its node; the notification is queued only when no
+        // handle is left.
         let mut c = handles.as_mut().cursor_mut_first();
         while let Some(h) = c.get_clone().map(util::arc_unpin) {
             h.release_handle.set_tx(tx.into());
 
-            let to = h.node.owner.as_arc_borrow();
-            let txnode = TxNodeRef::new_release_handle(h.clone());
-            if let Err(_) = to.queue.try_link_front(txnode) {
-                kernel::warn_on!(true);
+            h.as_arc_borrow().unlink();
+
+            let notify = {
+                let mut node_guard = h.node.inner.lock();
+                let (node_handles,) = node_guard.as_mut().unfold_mut();
+
+                node_handles.is_empty()
+            };
+
+            if notify {
+                let to = h.node.owner.as_arc_borrow();
+                let txnode = TxNodeRef::new_release_handle(h.clone());
+                if let Err(_) = to.queue.try_link_front(txnode) {
+                    kernel::warn_on!(true);
+                    c.try_unlink_and_move_next();
+                    continue;
+                }
+            } else {
                 c.try_unlink_and_move_next();
                 continue;
             }
 
-            h.as_arc_borrow().unlink();
             c.move_next();
         }
 
@@ -1469,6 +1505,11 @@ unsafe extern "C" fn op_send_message(
         Ok(()) => 0,
         Err(MessageError::Alloc(AllocError)) => ENOMEM.to_errno(),
         Err(MessageError::HandleForeign) => ENOTRECOVERABLE.to_errno(),
+        // The endpoint behind the handle is gone: the node was retired by
+        // its owner. ENOTCONN rather than EBADRQC, so user-space can tell
+        // "this handle is well-formed but its endpoint died" apart from
+        // "this id is not a handle at all".
+        Err(MessageError::NodeRetired) => ENOTCONN.to_errno(),
     }
 }
 

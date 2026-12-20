@@ -69,6 +69,7 @@ pub mod code {
     declare_err!(EOVERFLOW, "Value too large for defined data type.");
     declare_err!(EMSGSIZE, "Message too long.");
     declare_err!(ETIMEDOUT, "Connection timed out.");
+    declare_err!(ENOTCONN, "Transport endpoint is not connected.");
     declare_err!(EDQUOT, "Quota exceeded.");
     declare_err!(ENOTRECOVERABLE, "State not recoverable.");
     declare_err!(ERESTARTSYS, "Restart the system call.");
