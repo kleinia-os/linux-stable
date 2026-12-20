@@ -38,9 +38,15 @@ visible behavior of them. However, all nodes and handles of a single peer share
 a message queue.
 
 When the last handle to a node is released, the owning peer of the node
-receives a notification. Similarly, if a node is released, the owning peers of
-all handles referring to that node receive a notification. All notifications
-are ordered causally with any other ongoing communication.
+receives a notification, and the node becomes unreachable from then on: any
+remaining operation on a handle to it fails with ``ENOTCONN``. Similarly, if a
+node is released, the owning peers of all handles referring to that node
+receive a notification. All notifications are ordered causally with any other
+ongoing communication.
+
+The notification policy is *last handle*: the owner is notified when the
+very last handle to a node is released, including a handle held by the
+owner itself.
 
 Communication on the bus happens via transactions. A transaction is an atomic
 transmission of messages, which can include release notifications. All message
@@ -63,7 +69,12 @@ Operations
 The user-space API of bus1 is not decided on. This section describes the
 available operations as system calls, as they likely would be exposed by any
 user-space library. However, for development reasons the actual user-space API
-is currently performed via ioctls on a character device.
+is currently performed via ioctls on a character device. The device node is
+created with mode 0660 (owner and group ``root``); it is deliberately not
+world-accessible, since a peer is a long-lived resource context that pins
+kernel memory against its opener's resource context. Granting access to
+further users is a deployment decision, made with the usual mechanisms (udev
+rules, POSIX ACLs, or ``logind``'s device access tags).
 
 Peer Creation
 ^^^^^^^^^^^^^
@@ -79,9 +90,11 @@ Once the last file-descriptor referring to a peer is closed, the peer is
 released. Any resources of that peer are released, and any ongoing transactions
 targetting the peer will discard their messages.
 
-File descriptions pin the credentials of the calling process. A peer will use
-those pinned credentials for resource accounting. Otherwise, no ambient
-resources are used by bus1.
+File descriptions pin the resource context of the calling process (see
+`Resource Accounting`_). A peer will use this pinned context for resource
+accounting for its whole lifetime, surviving both the creating process
+exiting and the file-description being passed to other processes. Otherwise,
+no ambient resources are used by bus1.
 
 Transfer Command
 ^^^^^^^^^^^^^^^^
@@ -184,17 +197,22 @@ currently partial failure is not exposed, ``errors[i]`` is currently always
 set to 0 on success.
 
 All destination IDs must refer to a valid handle of the calling peer.
-``EBADRQC`` is returned if an ID did not refer to an handle. Currently, only
-a single message can be provided with a single send command, and this message
-is transmitted to all destinations in a single atomic transaction.
+``EBADRQC`` is returned if an ID did not refer to an handle, and ``ENOTCONN``
+is returned if the handle is valid but its node has been retired by its owner
+(that is, the last handle to the node was released and the owner was
+notified). Currently, only a single message can be provided with a single
+send command, and this message is transmitted to all destinations in a single
+atomic transaction.
 
 The message to be transmitted is provided as ``message``. This structure
 describes the payload of the message. ``message.flags`` must be 0.
 ``message.type`` must be ``BUS1_MESSAGE_TYPE_USER``. ``message.n_transfers``
 and ``message.ptr_transfers`` refer to an array of ``struct bus1_transfer``
 and describe handles to be transferred with the message. The transfers are
-used the same as in ``bus1_cmd_transfer(2)``, but ``BUS1_TRANSFER_FLAG_CREATE``
-is currently not refused.
+used the same as in ``bus1_cmd_transfer(2)``, except that
+``BUS1_TRANSFER_FLAG_CREATE`` is refused with ``EINVAL``: creating a node is
+an operation of the transfer command, and carrying the flag on a message
+transfer has no defined meaning.
 
 ``message.n_data_vecs`` and ``message.ptr_data_vecs`` provide the iovecs with
 the data to be transmitted with the message. Only the first ``message.n_data``
@@ -233,16 +251,24 @@ must be initialized by the caller and provide the space to store the data of
 the next message. The iovecs are never modified by the operation.
 
 If the message would exceed ``message.n_transfers`` or ``message.n_data``,
-``EMSGSIZE`` is returned and the fields are updated accordingly.
+``EMSGSIZE`` is returned and the fields are updated accordingly: on a
+``n_data`` shortage, ``message.n_data`` is set to the required size (and
+``message.n_transfers`` to the transferred-handle count), so a caller can
+retry with a sufficiently large buffer. A ``EMSGSIZE`` return never touches
+``metadata``, leaves the message queued, and the retry then delivers it. If
+``message`` itself points to invalid memory, ``EFAULT`` is returned and
+nothing is modified.
 
 Upon success, ``message`` is updated with data of the received message, with
-transferred handles and data written to the transfer array and iovecs.
+transferred handles and data written to the transfer array and iovecs. If
+writing ``metadata`` or ``message`` back fails, ``EFAULT`` is returned and
+the message stays queued: a retry with valid pointers delivers it.
 
 ``metadata`` is updated to contain more data about the message.
 ``metadata.flags`` is unused and set to 0. ``metadata.id`` contains the ID
 of the node the message was received on (or the ID of the handle in case of
 ``BUS1_MESSAGE_TYPE_NODE_RELEASE``). ``metadata.account`` contains the ID
-of the resource context of the sender.
+of the resource context of the sender (see `Resource Accounting`_).
 
 Errors
 ------
@@ -267,12 +293,21 @@ Resource Accounting
 -------------------
 
 Every peer has an associated resource context used to account claimed
-resources. This resource context is determined at the time the peer is created
-and it will never change over its lifetime. The default, and at this time only,
-accounting model is based on UNIX ``UIDs``. That is, each peer gets assigned
-the resource-context of the ``Effective UID`` of the process that creates it.
-From then on any resource consumption of the peer is accounted on this
-resource-context, and thus shared with all other peers of the same ``UID``.
+resources. This resource context is determined at the time the peer is
+created and it will never change over its lifetime. The accounting key is
+the cgroup id (the kernfs id of the default-hierarchy member) of the task
+that creates the peer. From then on any resource consumption of the peer is
+accounted on this resource-context, and thus shared with all other peers of
+the same cgroup, independently of which process or user owns them or where
+the file-description travels afterwards.
+
+Two resource slots are accounted: **objects** (every node and handle entry
+in a peer's namespace) and **bytes** (message payloads, pinned in kernel
+memory from *send* until the last receiver has taken the message; the
+buffers are memcg-accounted on the sender's cgroup). The message buffers of
+a transmission are charged on the sender's resource context for the whole
+time they are in flight; a transferred handle creates an entry in the
+receiving peer's namespace, charged on the receiver's own context.
 
 All allocations have upper limits which cannot be exceeded. An operation will
 return ``EDQUOT`` if the quota limits prevent an operation from being
@@ -281,6 +316,24 @@ configuration error, since there is generally no meaningful way to recover.
 Applications should expect to be spawned with suitable resource limits
 pre-configured. However, this is not enforced and user-space is free to react
 to ``EDQUOT`` as it wishes.
+
+The limits are configured at boot with the module parameters
+``bus1.max_objects`` and ``bus1.max_bytes`` (defaults: 1048576 objects and
+1 GiB of pinned message bytes per resource context; runtime writes to the
+sysfs parameters have no effect on an already-created accounting system).
+Every resource context can claim up to these limits from the global pool.
+The quota checks are not exact counters but implement a fair-share reserve
+algorithm: a context that wants to grow its share must leave a reserve for
+participants that might join later. A practical consequence is that a single
+resource context can only hold up to about half of the pool in steady state
+(the reserve the algorithm holds on its behalf grows with the share), and
+with ``n`` contexts concurrently claiming resources each context's steady
+state share approaches ``1/(n+1)`` of the pool. Resource limits are applied
+similar to mandatory access control: they ensure safe operation, and should
+only ever affect unexpected or malicious operations. The exact quotas are
+calculated at runtime and dynamically adapt to the number of different
+users that currently partake. The details are implementation specific and
+can change over time.
 
 Unlike all other bus properties, resource accounting is not part of the bus
 atomicity and ordering guarantees, nor does it implement strict rollback. This
@@ -298,19 +351,6 @@ However, note that monitoring of bus accounting is not considered a
 programmatic interface, nor are any explicit accounting APIs exposed. Thus, the
 only visible effect of resource accounting is getting ``EDQUOT`` if a counter
 is exceeded.
-
-Additionally to standard resource accounting, a peer can also allocate remote
-resources. This happens whenever a transaction transmits resources from
-a sender to a receiver. All such transactions are always accounted on the
-receiver at the time of *send*. To prevent senders from exhausting resources
-of a receiver, a peer only ever gets access to a subset of the resources of any
-other resource-context that does not match its own.
-
-The exact quotas are
-calculated at runtime and dynamically adapt to the number of different users
-that currently partake. The ideal is a fair linear distribution of the
-available resources, and the algorithm guarantees a quasi-linear distribution.
-Yet, the details are implementation specific and can change over time.
 
 Additionally, a second layer resource accounting separates peers of the same
 resource context. This is done to prevent malfunctioning peers from exceeding
