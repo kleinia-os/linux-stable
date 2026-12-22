@@ -855,7 +855,10 @@ impl Op {
             let to = m.via.node.owner.as_arc_borrow();
             let txnode = TxNodeRef::new_user(util::arc_unpin(m.clone()));
             if let Err(_) = to.queue.try_link_front(txnode) {
-                kernel::warn_on!(true);
+                // A peer seals its queue when it is released, and nothing
+                // on a sealed queue is dequeued anymore. A send racing
+                // such a release therefore cannot be delivered: drop it.
+                kernel::warn_on!(!to.queue.is_sealed());
                 c.try_unlink_and_move_next();
                 continue;
             }
@@ -877,7 +880,10 @@ impl Op {
                 let txnode =
                     TxNodeRef::new_release_node(util::arc_unpin(h.clone()));
                 if let Err(_) = to.queue.try_link_front(txnode) {
-                    kernel::warn_on!(true);
+                    // The holder released its peer and sealed its queue, so
+                    // it can no longer dequeue the notification. Nothing is
+                    // lost by dropping it.
+                    kernel::warn_on!(!to.queue.is_sealed());
                 } else {
                     h.release_node.queued.store(true, atomic::Relaxed);
                 }
@@ -912,7 +918,12 @@ impl Op {
                 let to = h.node.owner.as_arc_borrow();
                 let txnode = TxNodeRef::new_release_handle(h.clone());
                 if let Err(_) = to.queue.try_link_front(txnode) {
-                    kernel::warn_on!(true);
+                    // The owner released its peer and sealed its queue, so it
+                    // can no longer dequeue the notification. This is the
+                    // normal path for a peer that closes while holding the
+                    // last handle to one of its own nodes, and for the last
+                    // foreign holder of a node whose owner is already gone.
+                    kernel::warn_on!(!to.queue.is_sealed());
                 } else {
                     h.release_handle.queued.store(true, atomic::Relaxed);
                 }
