@@ -177,6 +177,11 @@ where
                 Err(v) => {
                     // If the list is sealed, no more entries can be linked.
                     if v == SEAL {
+                        // The entry was marked as linked above, but the list
+                        // never took it. Clear the mark again, so the entry
+                        // is unlinked as the caller expects, and dropping it
+                        // later does not report a linked node.
+                        ent_node_r.next.store(0, atomic::Relaxed);
                         // SAFETY: `ent_node` was just acquired from
                         // `pin_into_deref()` and is no longer used afterwards.
                         break Err(unsafe { Lrt::release(ent_node) });
